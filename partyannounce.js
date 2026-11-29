@@ -16,8 +16,8 @@ const STATE_FILE = 'party_announcements.json';
 const AUDIT_LIMIT = 1000;
 
 // Panels are public (everyone in the channel can watch progress) and delete themselves
-// 5 minutes after the last button press. Progress itself is saved, so reopening shows the same ticks.
-const PANEL_TTL_MS = Number(process.env.PARTY_PANEL_TTL_MS) || 5 * 60 * 1000;
+// 10 minutes after the last button press. Progress itself is saved, so reopening shows the same ticks.
+const PANEL_TTL_MS = Number(process.env.PARTY_PANEL_TTL_MS) || 10 * 60 * 1000;
 const panelTimers = new Map();
 function schedulePanelDelete(message) {
     if (!message) return;

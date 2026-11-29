@@ -640,7 +640,15 @@ async function handleHubButton(interaction, client) {
     if (id === 'tufc_hub_party' || id.startsWith('tufc_party_') || id === 'tufc_hub_lbh' || id.startsWith('tufc_lbh_') || id === 'tufc_hub_protest' || id.startsWith('tufc_pt_')) {
         return party.handlePartyButton(interaction, isManagementAuthorized);
     }
-    if (id === 'tufc_hub_member') { await showMemberMenu(interaction); return true; }  
+    if (id === 'tufc_hub_member') { await showMemberMenu(interaction); return true; }
+    if (id === 'tufc_hub_announcement') {
+        if (!(await isManagementAuthorized(interaction))) {
+            await interaction.reply({ flags: 64, content: '❌ Only authorized TUFC management roles can post announcements.' });
+            return true;
+        }
+        await interaction.showModal(getAnnouncementModal());
+        return true;
+    }  
     if (id === 'tufc_hub_hunt_reminder') {
     const {
         getActiveHunt,
