@@ -129,6 +129,19 @@ async function setSheetRole(ign, roleName) {
     return `📄 Perm sheet: **${ign}** added as **${roleName}**.`;
 }
 
+// The Waitlist Timer tab only lists people whose timer is still running.
+// Once a timer ends or is deleted, the person's row is removed.
+async function removeFromWaitlistSheet(t) {
+    if (t.kind !== 'wl') return null;
+    try {
+        await sheets.deleteWaitlistRow(t.ign);
+        return null;
+    } catch (error) {
+        console.error('[TRIAL/WL] Waitlist sheet cleanup failed:', error.message);
+        return '⚠️ I could not remove them from the **Waitlist Timer** sheet.';
+    }
+}
+
 async function mirrorWaitlist(t) {
     if (t.kind !== 'wl') return null;
     try {
@@ -137,7 +150,7 @@ async function mirrorWaitlist(t) {
             duration: t.durationLabel,
             startAt: t.startAt,
             endAt: t.endAt,
-            status: t.status === 'active' ? 'ACTIVE' : 'ENDED - WAITING FOR ADMIN',
+            status: 'ACTIVE',
             resets: t.resetCount || 0,
             lastReason: t.lastReset ? t.lastReset.reason : '',
             addedBy: t.createdByTag || '',
@@ -158,6 +171,7 @@ function menuPayload() {
             '**Admin Trial Timer** — someone on trial for an admin role.',
             '',
             'When a timer ends, TUFCBOT asks the admins to confirm **Yes / No** and updates the perm sheet.',
+            '**Reset** restarts a timer. **Delete** cancels it completely (no notification afterwards).',
         ].join('\n'));
 
     return {
@@ -166,10 +180,12 @@ function menuPayload() {
             new ActionRowBuilder().addComponents(
                 new ButtonBuilder().setCustomId('tufc_tw_start:wl').setLabel('Start Waitlist Timer').setEmoji('⏳').setStyle(ButtonStyle.Success),
                 new ButtonBuilder().setCustomId('tufc_tw_reset:wl').setLabel('Reset Waitlist Timer').setEmoji('🔄').setStyle(ButtonStyle.Danger),
+                new ButtonBuilder().setCustomId('tufc_tw_delete:wl').setLabel('Delete Waitlist Timer').setEmoji('🗑️').setStyle(ButtonStyle.Danger),
             ),
             new ActionRowBuilder().addComponents(
                 new ButtonBuilder().setCustomId('tufc_tw_start:trial').setLabel('Start Admin Trial').setEmoji('🛡️').setStyle(ButtonStyle.Success),
                 new ButtonBuilder().setCustomId('tufc_tw_reset:trial').setLabel('Reset Admin Trial').setEmoji('🔄').setStyle(ButtonStyle.Danger),
+                new ButtonBuilder().setCustomId('tufc_tw_delete:trial').setLabel('Delete Admin Trial').setEmoji('🗑️').setStyle(ButtonStyle.Danger),
             ),
             new ActionRowBuilder().addComponents(
                 new ButtonBuilder().setCustomId('tufc_tw_lookup').setLabel('Lookup WL and Admin Trial').setEmoji('🔎').setStyle(ButtonStyle.Primary),
@@ -336,6 +352,52 @@ async function resetTimer(interaction, kind, ign, reason) {
     ].filter(Boolean).join('\n');
 }
 
+// ───────────── Deleting a timer (cancels it completely) ─────────────
+async function deleteTimer(interaction, kind, ign, reason) {
+    const timer = findTimer(kind, ign);
+    if (!timer) {
+        return `❌ There is no ${KINDS[kind].label.toLowerCase()} running for **${ign}**. Use **Lookup** to check the exact name.`;
+    }
+    if (timer.status === 'deciding') {
+        return `⚠️ **${timer.ign}** is being confirmed by an admin right now. Try again in a moment.`;
+    }
+
+    db.timers = db.timers.filter(t => t !== timer);
+    save();
+    const warning = await removeFromWaitlistSheet(timer);
+
+    let posted = true;
+    try {
+        const channel = await interaction.client.channels.fetch(LOG_CHANNEL_ID);
+        const tag = await mentionFor(channel.guild, RESET_TAG_ID);
+        const roleLine = timer.kind === 'trial' && timer.roleId ? `\n🛡️ **Role on trial:** <@&${timer.roleId}>` : '';
+        await channel.send({
+            content: [
+                `${tag.text} 🗑️ **${KINDS[kind].label} deleted** for **${timer.ign}**${roleLine}`,
+                timer.createdBy ? `👤 **Created by:** <@${timer.createdBy}>` : null,
+                `🧹 **Deleted by:** <@${interaction.user.id}>`,
+                `📝 **Reason:** ${reason}`,
+            ].filter(Boolean).join('\n'),
+            allowedMentions: tag.allowedMentions,
+        });
+
+        // If the timer had already ended, switch off its old Yes / No buttons.
+        if (timer.messageId) {
+            const old = await channel.messages.fetch(timer.messageId).catch(() => null);
+            if (old) await old.edit({ components: [] }).catch(() => {});
+        }
+    } catch (error) {
+        posted = false;
+        console.error('[TRIAL/WL] Could not post the deletion:', error);
+    }
+
+    return [
+        `🗑️ **${timer.ign}** ${KINDS[kind].label.toLowerCase()} deleted. No notification will be sent for it.`,
+        posted ? `📝 Reason posted in <#${LOG_CHANNEL_ID}>.` : `⚠️ It was deleted, but I could not post the reason in <#${LOG_CHANNEL_ID}>. Check my permissions there.`,
+        warning,
+    ].filter(Boolean).join('\n');
+}
+
 // ───────────── Timer ended → ask the admins ─────────────
 async function notifyExpired(client, timer) {
     const channel = await client.channels.fetch(LOG_CHANNEL_ID).catch(() => null);
@@ -376,7 +438,7 @@ async function checkExpired(client) {
             save();
             try {
                 await notifyExpired(client, timer);
-                await mirrorWaitlist(timer);
+                await removeFromWaitlistSheet(timer); // ended, so no longer an active waitlister
             } catch (error) {
                 console.error(`[TRIAL/WL] Could not announce the end of ${timer.ign}'s timer:`, error);
                 timer.status = 'active';
@@ -394,6 +456,8 @@ function startTrialWlMonitor(client) {
     if (monitorStarted) return;
     monitorStarted = true;
     const tick = () => checkExpired(client).catch(error => console.error('[TRIAL/WL] Check failed:', error));
+    // Tidy up: waitlisters whose timer already ended should not be on the sheet.
+    for (const t of db.timers.filter(x => x.kind === 'wl' && x.status !== 'active')) void removeFromWaitlistSheet(t);
     tick();
     const interval = setInterval(tick, CHECK_INTERVAL_MS);
     if (interval.unref) interval.unref();
@@ -449,13 +513,8 @@ async function decide(interaction, timerId, answer) {
     db.timers = db.timers.filter(t => t !== timer);
     save();
 
-    if (timer.kind === 'wl') {
-        try { await sheets.deleteWaitlistRow(timer.ign); }
-        catch (error) {
-            console.error('[TRIAL/WL] Waitlist sheet cleanup failed:', error.message);
-            summary += '\n⚠️ I could not remove them from the **Waitlist Timer** sheet.';
-        }
-    }
+    const sheetWarning = await removeFromWaitlistSheet(timer);
+    if (sheetWarning) summary += `\n${sheetWarning}`;
 
     await interaction.editReply({
         content: `${interaction.message.content}\n\n${yes ? '✅ **Confirmed: YES**' : '❌ **Confirmed: NO**'} by <@${interaction.user.id}>\n${summary}`,
@@ -505,6 +564,16 @@ async function handleButton(interaction, isAuthorized) {
             .setCustomId(`tufc_modal_tw_start:${arg}`)
             .setTitle(`Start ${KINDS[arg].label}`)
             .addComponents(modalField('ign', 'In-Game Name', 'Enter the In-Game Name')));
+        return true;
+    }
+    if (head === 'tufc_tw_delete') {
+        await interaction.showModal(new ModalBuilder()
+            .setCustomId(`tufc_modal_tw_delete:${arg}`)
+            .setTitle(`Delete ${KINDS[arg].label}`)
+            .addComponents(
+                modalField('ign', 'In-Game Name', 'Exactly as entered on the timer'),
+                modalField('reason', 'Reason for deleting', 'Everyone will see this', TextInputStyle.Paragraph, 500),
+            ));
         return true;
     }
     if (head === 'tufc_tw_reset') {
@@ -583,6 +652,14 @@ async function handleModal(interaction, isAuthorized) {
             content: `${KINDS[kind].emoji} **${KINDS[kind].label}** for **${ign}** — choose how long it runs.`,
             components: durationRows(draftId),
         });
+        return true;
+    }
+
+    if (head === 'tufc_modal_tw_delete') {
+        const reason = interaction.fields.getTextInputValue('reason').trim();
+        if (!reason) { await interaction.reply({ flags: 64, content: '❌ A reason is required.' }); return true; }
+        await interaction.deferReply({ flags: 64 });
+        await interaction.editReply(await deleteTimer(interaction, kind, ign, reason));
         return true;
     }
 
