@@ -40,10 +40,13 @@ const MEMBER_ROLE_ID = '1362657797090705539';
 const WAITLIST_ROLE_ID = '1362658862980927600';
 
 const DURATIONS = [
-    { key: '1d', label: '1 day', ms: 24 * 60 * 60 * 1000 },
-    { key: '3d', label: '3 days', ms: 3 * 24 * 60 * 60 * 1000 },
-    { key: '1w', label: '1 week', ms: 7 * 24 * 60 * 60 * 1000 },
+    { key: '1d', label: '1 Day', ms: 1 * 24 * 60 * 60 * 1000 },
+    { key: '3d', label: '3 Days', ms: 3 * 24 * 60 * 60 * 1000 },
+    { key: '7d', label: '7 Days', ms: 7 * 24 * 60 * 60 * 1000 },
 ];
+const DAY_MS = 24 * 60 * 60 * 1000;
+const MAX_CUSTOM_DAYS = 365;
+const dayLabel = n => `${n} ${n === 1 ? 'Day' : 'Days'}`;
 const KINDS = {
     wl: { label: 'Waitlist Timer', short: 'Waitlist', emoji: '⏳' },
     trial: { label: 'Admin Trial Timer', short: 'Admin Trial', emoji: '🛡️' },
@@ -201,13 +204,19 @@ function lookupEmbed() {
         );
 }
 
-function durationSelect(draftId) {
-    return new ActionRowBuilder().addComponents(
-        new StringSelectMenuBuilder()
-            .setCustomId(`tufc_tw_dur:${draftId}`)
-            .setPlaceholder('Select duration')
-            .addOptions(DURATIONS.map(d => ({ label: d.label, value: d.key }))),
-    );
+// The dropdown, with a "Custom days" button underneath it.
+function durationRows(draftId) {
+    return [
+        new ActionRowBuilder().addComponents(
+            new StringSelectMenuBuilder()
+                .setCustomId(`tufc_tw_dur:${draftId}`)
+                .setPlaceholder('Select duration')
+                .addOptions(DURATIONS.map(d => ({ label: d.label, value: d.key }))),
+        ),
+        new ActionRowBuilder().addComponents(
+            new ButtonBuilder().setCustomId(`tufc_tw_custom:${draftId}`).setLabel('Custom days').setEmoji('✏️').setStyle(ButtonStyle.Secondary),
+        ),
+    ];
 }
 
 async function roleSelect(guild, draftId) {
@@ -225,8 +234,7 @@ async function roleSelect(guild, draftId) {
 }
 
 // ───────────── Creating a timer ─────────────
-async function createTimer(interaction, draft, durationKey, roleId) {
-    const duration = DURATIONS.find(d => d.key === durationKey);
+async function createTimer(interaction, draft, duration, roleId) {
     const now = Date.now();
     const timer = {
         id: `${draft.kind}-${now.toString(36)}${Math.random().toString(36).slice(2, 6)}`,
@@ -448,12 +456,24 @@ async function handleButton(interaction, isAuthorized) {
 
     if (head === 'tufc_tw_decide') { await decide(interaction, arg, arg2); return true; }
 
+    if (head === 'tufc_tw_custom') {
+        cleanupDrafts();
+        const draft = drafts.get(arg);
+        if (!draft) { await interaction.update({ content: '❌ This setup expired. Please start again from the hub.', components: [] }); return true; }
+        if (draft.userId !== interaction.user.id) { await interaction.reply({ flags: 64, content: '❌ Only the person who started this can answer it.' }); return true; }
+        await interaction.showModal(new ModalBuilder()
+            .setCustomId(`tufc_modal_tw_custom:${arg}`)
+            .setTitle('Custom days')
+            .addComponents(modalField('days', 'Number of days', `Whole number, 1 to ${MAX_CUSTOM_DAYS}`, TextInputStyle.Short, 3)));
+        return true;
+    }
+
     if (!KINDS[arg]) return true;
     if (head === 'tufc_tw_start') {
         await interaction.showModal(new ModalBuilder()
             .setCustomId(`tufc_modal_tw_start:${arg}`)
             .setTitle(`Start ${KINDS[arg].label}`)
-            .addComponents(modalField('ign', 'IGN or name', 'Enter the IGN or name')));
+            .addComponents(modalField('ign', 'In-Game Name', 'Enter the In-Game Name')));
         return true;
     }
     if (head === 'tufc_tw_reset') {
@@ -461,7 +481,7 @@ async function handleButton(interaction, isAuthorized) {
             .setCustomId(`tufc_modal_tw_reset:${arg}`)
             .setTitle(`Reset ${KINDS[arg].label}`)
             .addComponents(
-                modalField('ign', 'IGN or name', 'Exactly as entered on the timer'),
+                modalField('ign', 'In-Game Name', 'Exactly as entered on the timer'),
                 modalField('reason', 'Reason for reset', 'Everyone will see this', TextInputStyle.Paragraph, 500),
             ));
         return true;
@@ -479,9 +499,41 @@ async function handleModal(interaction, isAuthorized) {
     }
 
     const [head, kind] = id.split(':');
+
+    if (head === 'tufc_modal_tw_custom') {
+        cleanupDrafts();
+        const draftId = kind; // the part after the colon is the draft ID here
+        const draft = drafts.get(draftId);
+        const respond = payload => (interaction.isFromMessage && interaction.isFromMessage())
+            ? interaction.update(payload) : interaction.reply({ flags: 64, ...payload });
+        if (!draft) { await respond({ content: '❌ This setup expired. Please start again from the hub.', components: [] }); return true; }
+        if (draft.userId !== interaction.user.id) { await interaction.reply({ flags: 64, content: '❌ Only the person who started this can answer it.' }); return true; }
+
+        const raw = interaction.fields.getTextInputValue('days').trim();
+        const days = /^\d+$/.test(raw) ? Number(raw) : NaN;
+        if (!Number.isInteger(days) || days < 1 || days > MAX_CUSTOM_DAYS) {
+            await interaction.reply({ flags: 64, content: `❌ Please enter a whole number of days from 1 to ${MAX_CUSTOM_DAYS}. Press **Custom days** to try again.` });
+            return true;
+        }
+        const duration = { label: dayLabel(days), ms: days * DAY_MS };
+
+        if (draft.kind === 'wl') {
+            drafts.delete(draftId);
+            await respond({ content: '⏳ Starting the timer…', components: [] });
+            await interaction.editReply({ content: await createTimer(interaction, draft, duration, null), components: [] });
+            return true;
+        }
+        draft.duration = duration;
+        await respond({
+            content: `🛡️ **${KINDS.trial.label}** for **${draft.ign}** (${duration.label}) — now choose the admin role they are trialling for.`,
+            components: [await roleSelect(interaction.guild, draftId)],
+        });
+        return true;
+    }
+
     if (!KINDS[kind]) return true;
     const ign = interaction.fields.getTextInputValue('ign').trim();
-    if (!ign) { await interaction.reply({ flags: 64, content: '❌ Please enter an IGN or name.' }); return true; }
+    if (!ign) { await interaction.reply({ flags: 64, content: '❌ Please enter an In-Game Name.' }); return true; }
 
     if (head === 'tufc_modal_tw_start') {
         const existing = findTimer(kind, ign);
@@ -495,7 +547,7 @@ async function handleModal(interaction, isAuthorized) {
         await interaction.reply({
             flags: 64,
             content: `${KINDS[kind].emoji} **${KINDS[kind].label}** for **${ign}** — choose how long it runs.`,
-            components: [durationSelect(draftId)],
+            components: durationRows(draftId),
         });
         return true;
     }
@@ -527,15 +579,15 @@ async function handleSelect(interaction, isAuthorized) {
     if (draft.userId !== interaction.user.id) { await interaction.reply({ flags: 64, content: '❌ Only the person who started this can answer it.' }); return true; }
 
     if (head === 'tufc_tw_dur') {
-        const key = interaction.values[0];
-        if (!DURATIONS.some(d => d.key === key)) return true;
+        const duration = DURATIONS.find(d => d.key === interaction.values[0]);
+        if (!duration) return true;
         if (draft.kind === 'wl') {
             drafts.delete(draftId);
             await interaction.update({ content: '⏳ Starting the timer…', components: [] });
-            await interaction.editReply({ content: await createTimer(interaction, draft, key, null), components: [] });
+            await interaction.editReply({ content: await createTimer(interaction, draft, duration, null), components: [] });
             return true;
         }
-        draft.durationKey = key;
+        draft.duration = duration;
         await interaction.update({
             content: `🛡️ **${KINDS.trial.label}** for **${draft.ign}** — now choose the admin role they are trialling for.`,
             components: [await roleSelect(interaction.guild, draftId)],
@@ -545,10 +597,10 @@ async function handleSelect(interaction, isAuthorized) {
 
     // tufc_tw_role
     const roleId = interaction.values[0];
-    if (!ADMIN_ROLE_IDS.includes(roleId) || !draft.durationKey) return true;
+    if (!ADMIN_ROLE_IDS.includes(roleId) || !draft.duration) return true;
     drafts.delete(draftId);
     await interaction.update({ content: '⏳ Starting the timer…', components: [] });
-    await interaction.editReply({ content: await createTimer(interaction, draft, draft.durationKey, roleId), components: [] });
+    await interaction.editReply({ content: await createTimer(interaction, draft, draft.duration, roleId), components: [] });
     return true;
 }
 

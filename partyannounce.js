@@ -131,7 +131,9 @@ function buildMessage(partyKey, stage) {
     const line = stage === 'drop' ? `${t.name} — ${t.drop}`
         : stage === 'end' ? `${t.name} — ${t.end}`
         : `${t.name} — ${stage} ${t.stageEmoji}`;
-    return toSmallCaps(line);
+    const out = toSmallCaps(line);
+    // Kini keeps a capital K while the rest stays in small caps.
+    return partyKey === 'kini' ? out.split(toSmallCaps('kini')).join('K' + toSmallCaps('ini')) : out;
 }
 
 function logAudit(entry) {
