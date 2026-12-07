@@ -185,7 +185,8 @@ function lookupEmbed() {
             : '⌛ ended — waiting for an admin to confirm';
         const role = t.kind === 'trial' && t.roleId ? ` · <@&${t.roleId}>` : '';
         const resets = t.resetCount ? ` · reset ×${t.resetCount}` : '';
-        return `• **${t.ign}**${role} — ${state}${resets}`;
+        const by = t.createdBy ? ` · by <@${t.createdBy}>` : '';
+        return `• **${t.ign}**${role} — ${state}${resets}${by}`;
     };
     const section = kind => {
         const list = db.timers.filter(t => t.kind === kind).sort((a, b) => a.endAt - b.endAt);
@@ -261,10 +262,30 @@ async function createTimer(interaction, draft, duration, roleId) {
     save();
     const warning = await mirrorWaitlist(timer);
 
+    // Everyone can see when a timer starts and who started it. Nobody is pinged.
+    let posted = true;
+    try {
+        const channel = await interaction.client.channels.fetch(LOG_CHANNEL_ID);
+        const trialLine = timer.kind === 'trial' ? `\n🛡️ **Role on trial:** <@&${timer.roleId}>` : '';
+        await channel.send({
+            content: [
+                `${KINDS[timer.kind].emoji} **${KINDS[timer.kind].label} started** for **${timer.ign}**${trialLine}`,
+                `👤 **Created by:** <@${timer.createdBy}>`,
+                `⏱️ **Duration:** ${timer.durationLabel}`,
+                `🕒 **Started:** ${ts(timer.startAt)} · **Ends:** ${ts(timer.endAt)} (${ts(timer.endAt, 'R')})`,
+            ].join('\n'),
+            allowedMentions: { parse: [] },
+        });
+    } catch (error) {
+        posted = false;
+        console.error('[TRIAL/WL] Could not post the timer start:', error);
+    }
+
     const roleLine = timer.kind === 'trial' ? `\n🛡️ Role on trial: <@&${timer.roleId}>` : '';
     return [
         `✅ **${KINDS[timer.kind].label}** started for **${timer.ign}**.${roleLine}`,
         `⏱️ **${timer.durationLabel}** — ends ${ts(timer.endAt)} (${ts(timer.endAt, 'R')}).`,
+        posted ? `📢 Posted in <#${LOG_CHANNEL_ID}>.` : `⚠️ The timer is running, but I could not post it in <#${LOG_CHANNEL_ID}>. Check my permissions there.`,
         warning,
     ].filter(Boolean).join('\n');
 }
@@ -296,10 +317,11 @@ async function resetTimer(interaction, kind, ign, reason) {
         await channel.send({
             content: [
                 `${tag.text} 🔄 **${KINDS[kind].label} reset** for **${timer.ign}**${roleLine}`,
-                `👤 **Reset by:** <@${interaction.user.id}>`,
+                timer.createdBy ? `👤 **Created by:** <@${timer.createdBy}>` : null,
+                `🔁 **Reset by:** <@${interaction.user.id}>`,
                 `📝 **Reason:** ${reason}`,
                 `⏱️ **New end:** ${ts(timer.endAt)} (${ts(timer.endAt, 'R')})`,
-            ].join('\n'),
+            ].filter(Boolean).join('\n'),
             allowedMentions: tag.allowedMentions,
         });
     } catch (error) {
@@ -328,9 +350,10 @@ async function notifyExpired(client, timer) {
     const sent = await channel.send({
         content: [
             `${tag.text} ⏰ **${KINDS[timer.kind].short} ended** for **${timer.ign}**${roleLine}`,
+            timer.createdBy ? `👤 **Created by:** <@${timer.createdBy}>` : null,
             `🕒 Started ${ts(timer.startAt)} · ended ${ts(timer.endAt)}`,
             question,
-        ].join('\n'),
+        ].filter(Boolean).join('\n'),
         allowedMentions: tag.allowedMentions,
         components: [new ActionRowBuilder().addComponents(
             new ButtonBuilder().setCustomId(`tufc_tw_decide:${timer.id}:yes`).setLabel('Yes').setEmoji('✅').setStyle(ButtonStyle.Success),
