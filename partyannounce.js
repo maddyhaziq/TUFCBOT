@@ -50,6 +50,7 @@ const DEFAULT_TEMPLATES = {
     catcafe: { title: 'Cat Cafe', emoji: '🐱', name: 'Cat Cafe', stageEmoji: '🐱🌙', drop: 'Cat dropped', end: 'Cat got out of the bag' },
     dogstar: { title: 'Dog Star', emoji: '🐶', name: 'Dog Star', stageEmoji: '🐶🌙🏎️', drop: 'Doggies dropped', end: 'Who let the dogs out?' },
     invite:  { title: 'Invite Parties', emoji: '💌', name: 'Invite Party', stageEmoji: '💌✨', drop: 'Invite party dropped', end: 'Invite party has ended' },
+    kini:    { title: 'Kini Party', emoji: '🍕', name: 'Kini Party', stageEmoji: '🍕✨', drop: 'Kini party dropped', end: 'Kini party has ended' },
 };
 const PARTY_KEYS = Object.keys(DEFAULT_TEMPLATES);
 
@@ -319,6 +320,15 @@ async function handlePartyButton(interaction, isAuthorized) {
     if (action === 'post') {
         if (!STAGES.includes(stage)) return true;
 
+        // EC announcements tag the same @LBH role as Regular Parties LBH.
+        const guildRoles = interaction.guild?.roles.cache;
+        const lbhRoleId = process.env.LBH_ROLE_ID;
+        const lbhRole = (lbhRoleId && guildRoles?.get(lbhRoleId)) || guildRoles?.find(r => r.name.toLowerCase() === 'lbh');
+        if (!lbhRole) {
+            await updatePanel(interaction, controlsPayload(partyKey, '❌ I could not find the **LBH** role. Set `LBH_ROLE_ID` in your .env or name the role exactly `LBH`.'));
+            return true;
+        }
+
         // Duplicate protection. This check-and-set runs before any await,
         // so two quick clicks cannot both get through.
         if (db.progress[partyKey][stage]) {
@@ -331,7 +341,7 @@ async function handlePartyButton(interaction, isAuthorized) {
         try {
             const channel = await interaction.guild.channels.fetch(targetChannelId()).catch(() => null);
             if (!channel || typeof channel.send !== 'function') throw new Error(`Cannot access channel ${targetChannelId()}`);
-            const sent = await channel.send({ content: buildMessage(partyKey, stage), allowedMentions: { parse: [] } });
+            const sent = await channel.send({ content: `${lbhRole} ${buildMessage(partyKey, stage)}`, allowedMentions: { roles: [lbhRole.id] } });
             record.messageId = sent.id;
             logAudit({ party: partyKey, stage, action: 'post', by: record.by, tag: record.tag, messageId: sent.id });
             save();

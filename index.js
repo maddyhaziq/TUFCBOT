@@ -34,6 +34,7 @@ const {
     handlePublicModal
 } = require('./publichub');
 const { startTimers } = require('./timers');
+const { startTrialWlMonitor } = require('./trialwl');
 const { startEventMonitor, refreshEvents } = require('./eventmonitor');
 const {
     startHuntMonitor,
@@ -347,6 +348,7 @@ client.once('clientReady', async () => {
     console.log(`✅ ${client.user.tag} is online!`);
     startPOTDMonitor(client);
     startTimers(client);
+    startTrialWlMonitor(client);
     startEventMonitor(client);
     startHuntMonitor(client);
     startPimdChatMirror(client);

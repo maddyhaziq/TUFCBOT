@@ -386,6 +386,156 @@ async function updateMemberStats(ign, statsValue, unit = 'MCS') {
     return { success: true, ign, statsValue: numericValue, unit: statUnit, row: sheetRow };
 }
 
+
+// ───────────── Add a member with a role in one write ─────────────
+async function addMemberWithRole(ign, role) {
+    const rows = await getMembers();
+    if (rows.length === 0) throw new Error('No member header row found.');
+
+    const headers = rows[0];
+    const ignIndex = findHeader(headers, ['IGN']);
+    const roleIndex = findHeader(headers, ['ROLE', 'TAG', 'CLUB ROLE']);
+    if (ignIndex === -1 || roleIndex === -1) throw new Error('IGN or ROLE column could not be found.');
+
+    const exists = rows.slice(1).some(row => normalize(row[ignIndex]) === normalize(ign));
+    if (exists) return { success: false, reason: 'MEMBER_EXISTS' };
+
+    const values = Array(headers.length).fill('');
+    values[ignIndex] = String(ign).trim();
+    values[roleIndex] = String(role).trim();
+
+    await sheets.spreadsheets.values.append({
+        spreadsheetId: SPREADSHEET_ID,
+        range: `'${SHEET_NAME}'!B:P`,
+        valueInputOption: 'USER_ENTERED',
+        insertDataOption: 'INSERT_ROWS',
+        requestBody: { values: [values] },
+    });
+
+    return { success: true, ign: String(ign).trim(), role: String(role).trim() };
+}
+
+// ───────────── Waitlist Timer tab (sits beside the members tab) ─────────────
+const WAITLIST_SHEET_NAME = 'WAITLIST TIMER';
+const WAITLIST_HEADERS = ['IGN', 'DURATION', 'STARTED', 'ENDS', 'STATUS', 'RESETS', 'LAST RESET REASON', 'ADDED BY'];
+let waitlistSheetId = null;
+let waitlistQueue = Promise.resolve();
+
+// Waitlist writes run one at a time so two quick button presses cannot collide.
+function queueWaitlist(fn) {
+    const run = waitlistQueue.catch(() => {}).then(fn);
+    waitlistQueue = run;
+    return run;
+}
+
+function formatBruneiTime(ms) {
+    if (!ms) return '';
+    return new Intl.DateTimeFormat('en-GB', {
+        timeZone: 'Asia/Brunei', day: '2-digit', month: '2-digit', year: '2-digit',
+        hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
+    }).format(new Date(ms)).replace(',', '');
+}
+
+async function ensureWaitlistSheet() {
+    if (waitlistSheetId !== null) return waitlistSheetId;
+
+    const meta = await sheets.spreadsheets.get({ spreadsheetId: SPREADSHEET_ID, fields: 'sheets.properties' });
+    const all = meta.data.sheets || [];
+    let sheet = all.find(item => item.properties && item.properties.title === WAITLIST_SHEET_NAME);
+
+    if (!sheet) {
+        const members = all.find(item => item.properties && item.properties.title === SHEET_NAME);
+        const properties = { title: WAITLIST_SHEET_NAME };
+        if (members) properties.index = members.properties.index + 1; // right beside the members tab
+
+        const created = await sheets.spreadsheets.batchUpdate({
+            spreadsheetId: SPREADSHEET_ID,
+            requestBody: { requests: [{ addSheet: { properties } }] },
+        });
+        sheet = { properties: created.data.replies[0].addSheet.properties };
+
+        await sheets.spreadsheets.values.update({
+            spreadsheetId: SPREADSHEET_ID,
+            range: `'${WAITLIST_SHEET_NAME}'!A1:H1`,
+            valueInputOption: 'RAW',
+            requestBody: { values: [WAITLIST_HEADERS] },
+        });
+    }
+
+    waitlistSheetId = sheet.properties.sheetId;
+    return waitlistSheetId;
+}
+
+async function findWaitlistRow(ign) {
+    const response = await sheets.spreadsheets.values.get({
+        spreadsheetId: SPREADSHEET_ID,
+        range: `'${WAITLIST_SHEET_NAME}'!A:A`,
+    });
+    const rows = response.data.values || [];
+    for (let i = 1; i < rows.length; i++) {
+        if (normalize(rows[i][0]) === normalize(ign)) return i + 1; // 1-based sheet row
+    }
+    return -1;
+}
+
+// Add the person, or refresh their row when the timer is reset.
+function upsertWaitlistRow(entry) {
+    return queueWaitlist(async () => {
+        try {
+            await ensureWaitlistSheet();
+            const values = [[
+                String(entry.ign).trim(),
+                entry.duration || '',
+                formatBruneiTime(entry.startAt),
+                formatBruneiTime(entry.endAt),
+                entry.status || 'ACTIVE',
+                entry.resets || 0,
+                entry.lastReason || '',
+                entry.addedBy || '',
+            ]];
+            const row = await findWaitlistRow(entry.ign);
+            if (row === -1) {
+                await sheets.spreadsheets.values.append({
+                    spreadsheetId: SPREADSHEET_ID,
+                    range: `'${WAITLIST_SHEET_NAME}'!A:H`,
+                    valueInputOption: 'RAW',
+                    insertDataOption: 'INSERT_ROWS',
+                    requestBody: { values },
+                });
+                return { success: true, action: 'added' };
+            }
+            await sheets.spreadsheets.values.update({
+                spreadsheetId: SPREADSHEET_ID,
+                range: `'${WAITLIST_SHEET_NAME}'!A${row}:H${row}`,
+                valueInputOption: 'RAW',
+                requestBody: { values },
+            });
+            return { success: true, action: 'updated', row };
+        } catch (error) {
+            waitlistSheetId = null; // tab may have been renamed or deleted; look it up again next time
+            throw error;
+        }
+    });
+}
+
+function deleteWaitlistRow(ign) {
+    return queueWaitlist(async () => {
+        try {
+            const sheetId = await ensureWaitlistSheet();
+            const row = await findWaitlistRow(ign);
+            if (row === -1) return { success: false, reason: 'NOT_FOUND' };
+            await sheets.spreadsheets.batchUpdate({
+                spreadsheetId: SPREADSHEET_ID,
+                requestBody: { requests: [{ deleteDimension: { range: { sheetId, dimension: 'ROWS', startIndex: row - 1, endIndex: row } } }] },
+            });
+            return { success: true, row };
+        } catch (error) {
+            waitlistSheetId = null;
+            throw error;
+        }
+    });
+}
+
 module.exports = {
     getMembers,
     updateGoldPass,
@@ -397,4 +547,7 @@ module.exports = {
     updateMemberDiscordId,
     updateMemberStats,
     markGoldPassNotified,
+    addMemberWithRole,
+    upsertWaitlistRow,
+    deleteWaitlistRow,
 };

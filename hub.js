@@ -30,6 +30,7 @@ const {
 const { PARTY_INFO, parseDuration, formatDuration, listTimers, createTimer } = require('./timers');
 const { solveDormUpgrade } = require('./dorm_calculator');
 const party = require('./partyannounce');
+const trialwl = require('./trialwl');
 
 const MANAGEMENT_CHANNEL_ID = '1546018842357010452';
 const MANAGEMENT_THREAD_ID = '1362653602006696056';
@@ -473,6 +474,7 @@ function buildHubRows() {
         new ButtonBuilder().setCustomId('tufc_hub_member').setLabel('Members').setEmoji('👥').setStyle(ButtonStyle.Primary),
         new ButtonBuilder().setCustomId('tufc_hub_goldpass').setLabel('Gold Passes').setEmoji('💳').setStyle(ButtonStyle.Success),
         new ButtonBuilder().setCustomId('tufc_hub_timers').setLabel('EC Party Timers').setEmoji('⏱️').setStyle(ButtonStyle.Primary),
+        new ButtonBuilder().setCustomId('tufc_hub_trialwl').setLabel('Trial and Waitlist Timer').setEmoji('⏳').setStyle(ButtonStyle.Primary),
     );
 
     const row2 = new ActionRowBuilder().addComponents(
@@ -637,6 +639,7 @@ async function handleHubButton(interaction, client) {
     if (!interaction.isButton()) return false;
     const id = interaction.customId;
     if (!id.startsWith('tufc_')) return false;
+    if (id === 'tufc_hub_trialwl' || id.startsWith('tufc_tw_')) return trialwl.handleButton(interaction, isManagementAuthorized);
     if (id === 'tufc_hub_party' || id.startsWith('tufc_party_') || id === 'tufc_hub_lbh' || id.startsWith('tufc_lbh_') || id === 'tufc_hub_protest' || id.startsWith('tufc_pt_')) {
         return party.handlePartyButton(interaction, isManagementAuthorized);
     }
@@ -985,6 +988,7 @@ async function handleHubTimerMentionSelect(interaction) {
 }
 
 async function handleHubSelectMenu(interaction, client) {
+    if (interaction.isAnySelectMenu() && interaction.customId.startsWith('tufc_tw_')) return trialwl.handleSelect(interaction, isManagementAuthorized);
     if (await handleHubTimerMentionSelect(interaction)) return true;
     if (!interaction.isAnySelectMenu()) return false;
     const id = interaction.customId;
@@ -1271,6 +1275,7 @@ async function handleHubModal(interaction, client) {
     const id = interaction.customId;
     if (!id.startsWith('tufc_modal_')) return false;
     if (id.startsWith('tufc_modal_party_')) return party.handlePartyModal(interaction, isManagementAuthorized);
+    if (id.startsWith('tufc_modal_tw_')) return trialwl.handleModal(interaction, isManagementAuthorized);
 
     if (id === 'tufc_modal_member_lookup') {
         await interaction.deferReply({ flags: 64 });
