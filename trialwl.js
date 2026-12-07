@@ -45,8 +45,13 @@ const DURATIONS = [
     { key: '7d', label: '7 Days', ms: 7 * 24 * 60 * 60 * 1000 },
 ];
 const DAY_MS = 24 * 60 * 60 * 1000;
-const MAX_CUSTOM_DAYS = 365;
-const dayLabel = n => `${n} ${n === 1 ? 'Day' : 'Days'}`;
+const MINUTE_MS = 60 * 1000;
+// Custom durations an admin can type in. Minutes go up to 365 days' worth.
+const CUSTOM_UNITS = {
+    days: { ms: DAY_MS, max: 365, one: 'Day', many: 'Days', title: 'Custom days', field: 'Number of days' },
+    minutes: { ms: MINUTE_MS, max: 365 * 24 * 60, one: 'Minute', many: 'Minutes', title: 'Custom minutes', field: 'Number of minutes' },
+};
+const customLabel = (unit, n) => `${n} ${n === 1 ? CUSTOM_UNITS[unit].one : CUSTOM_UNITS[unit].many}`;
 const KINDS = {
     wl: { label: 'Waitlist Timer', short: 'Waitlist', emoji: '⏳' },
     trial: { label: 'Admin Trial Timer', short: 'Admin Trial', emoji: '🛡️' },
@@ -204,7 +209,7 @@ function lookupEmbed() {
         );
 }
 
-// The dropdown, with a "Custom days" button underneath it.
+// The dropdown, with "Custom days" and "Custom minutes" buttons underneath it.
 function durationRows(draftId) {
     return [
         new ActionRowBuilder().addComponents(
@@ -214,7 +219,8 @@ function durationRows(draftId) {
                 .addOptions(DURATIONS.map(d => ({ label: d.label, value: d.key }))),
         ),
         new ActionRowBuilder().addComponents(
-            new ButtonBuilder().setCustomId(`tufc_tw_custom:${draftId}`).setLabel('Custom days').setEmoji('✏️').setStyle(ButtonStyle.Secondary),
+            new ButtonBuilder().setCustomId(`tufc_tw_custom:days:${draftId}`).setLabel('Custom days').setEmoji('✏️').setStyle(ButtonStyle.Secondary),
+            new ButtonBuilder().setCustomId(`tufc_tw_custom:minutes:${draftId}`).setLabel('Custom minutes').setEmoji('⏲️').setStyle(ButtonStyle.Secondary),
         ),
     ];
 }
@@ -457,14 +463,16 @@ async function handleButton(interaction, isAuthorized) {
     if (head === 'tufc_tw_decide') { await decide(interaction, arg, arg2); return true; }
 
     if (head === 'tufc_tw_custom') {
+        const unit = CUSTOM_UNITS[arg];
+        if (!unit) return true;
         cleanupDrafts();
-        const draft = drafts.get(arg);
+        const draft = drafts.get(arg2);
         if (!draft) { await interaction.update({ content: '❌ This setup expired. Please start again from the hub.', components: [] }); return true; }
         if (draft.userId !== interaction.user.id) { await interaction.reply({ flags: 64, content: '❌ Only the person who started this can answer it.' }); return true; }
         await interaction.showModal(new ModalBuilder()
-            .setCustomId(`tufc_modal_tw_custom:${arg}`)
-            .setTitle('Custom days')
-            .addComponents(modalField('days', 'Number of days', `Whole number, 1 to ${MAX_CUSTOM_DAYS}`, TextInputStyle.Short, 3)));
+            .setCustomId(`tufc_modal_tw_custom:${arg}:${arg2}`)
+            .setTitle(unit.title)
+            .addComponents(modalField('amount', unit.field, `Whole number, 1 to ${unit.max}`, TextInputStyle.Short, String(unit.max).length)));
         return true;
     }
 
@@ -498,24 +506,27 @@ async function handleModal(interaction, isAuthorized) {
         return true;
     }
 
-    const [head, kind] = id.split(':');
+    const [head, kind, extra] = id.split(':');
 
     if (head === 'tufc_modal_tw_custom') {
+        const unitKey = kind; // "days" or "minutes"
+        const unit = CUSTOM_UNITS[unitKey];
+        if (!unit) return true;
         cleanupDrafts();
-        const draftId = kind; // the part after the colon is the draft ID here
+        const draftId = extra;
         const draft = drafts.get(draftId);
         const respond = payload => (interaction.isFromMessage && interaction.isFromMessage())
             ? interaction.update(payload) : interaction.reply({ flags: 64, ...payload });
         if (!draft) { await respond({ content: '❌ This setup expired. Please start again from the hub.', components: [] }); return true; }
         if (draft.userId !== interaction.user.id) { await interaction.reply({ flags: 64, content: '❌ Only the person who started this can answer it.' }); return true; }
 
-        const raw = interaction.fields.getTextInputValue('days').trim();
-        const days = /^\d+$/.test(raw) ? Number(raw) : NaN;
-        if (!Number.isInteger(days) || days < 1 || days > MAX_CUSTOM_DAYS) {
-            await interaction.reply({ flags: 64, content: `❌ Please enter a whole number of days from 1 to ${MAX_CUSTOM_DAYS}. Press **Custom days** to try again.` });
+        const raw = interaction.fields.getTextInputValue('amount').trim();
+        const amount = /^\d+$/.test(raw) ? Number(raw) : NaN;
+        if (!Number.isInteger(amount) || amount < 1 || amount > unit.max) {
+            await interaction.reply({ flags: 64, content: `❌ Please enter a whole number of ${unit.many.toLowerCase()} from 1 to ${unit.max}. Press **${unit.title}** to try again.` });
             return true;
         }
-        const duration = { label: dayLabel(days), ms: days * DAY_MS };
+        const duration = { label: customLabel(unitKey, amount), ms: amount * unit.ms };
 
         if (draft.kind === 'wl') {
             drafts.delete(draftId);
