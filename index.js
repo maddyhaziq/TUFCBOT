@@ -356,6 +356,12 @@ client.once('clientReady', async () => {
 });
 
 // Convert DD/MM/YYYY into a JavaScript Date
+// Converts any sheet value (number, empty, undefined) to safe text for Discord embed fields
+function fieldValue(v) {
+    const s = String(v ?? '').trim();
+    return s === '' ? '—' : s.slice(0, 1024);
+}
+
 function parseDate(dateString) {
     if (!dateString) return null;
     const parts = String(dateString).trim().split('/');
@@ -730,57 +736,57 @@ if (interaction.commandName === 'plunder') {
                 .addFields(
                     {
                         name: 'IGN',
-                        value: member['IGN'] || '—',
+                        value: fieldValue(member['IGN']),
                         inline: true
                     },
                     {
                         name: 'Role',
-                        value: member['ROLE'] || '—',
+                        value: fieldValue(member['ROLE']),
                         inline: true
                     },
                     {
                         name: 'Club Tag',
-                        value: member['CLUB TAG'] || '—',
+                        value: fieldValue(member['CLUB TAG']),
                         inline: true
                     },
                     {
                         name: 'STAT',
-                        value: member['STAT'] || '—',
+                        value: fieldValue(member['STAT']),
                         inline: false
                     },
                     {
                         name: 'GP',
-                        value: member['GP'] || '—',
+                        value: fieldValue(member['GP']),
                         inline: true
                     },
                     {
                         name: 'Status',
-                        value: member['STATUS'] || '—',
+                        value: fieldValue(member['STATUS']),
                         inline: true
                     },
                     {
                         name: 'GP Start Date',
-                        value: member['GP START DATE'] || '—',
+                        value: fieldValue(member['GP START DATE']),
                         inline: true
                     },
                     {
                         name: 'GP End Date',
-                        value: member['GP END DATE'] || '—',
+                        value: fieldValue(member['GP END DATE']),
                         inline: true
                     },
                     {
                         name: 'Remarks',
-                        value: member['REMARKS'] || '—',
+                        value: fieldValue(member['REMARKS']),
                         inline: false
                     },
                     {
                         name: 'Other Remarks',
-                        value: member['OTHER REMARKS'] || '—',
+                        value: fieldValue(member['OTHER REMARKS']),
                         inline: false
                     },
                     {
                         name: 'Banned Pips',
-                        value: member['BANNED PIPS'] || '—',
+                        value: fieldValue(member['BANNED PIPS']),
                         inline: false
                     }
                 );
@@ -794,7 +800,7 @@ if (interaction.commandName === 'plunder') {
             console.error('Member lookup error:', error);
 
             await interaction.editReply(
-                '❌ There was a problem reading the Google Sheet.'
+                '❌ Could not build the member profile. Please check the logs.'
             );
         }
 
@@ -897,9 +903,9 @@ if (interaction.commandName === 'plunder') {
                 embed.addFields({
                     name: `${member['IGN'] || 'Unknown'} — ${status}`,
                     value:
-                        `**GP:** ${member['GP'] || '—'}\n` +
-                        `**Start:** ${member['GP START DATE'] || '—'}\n` +
-                        `**End:** ${member['GP END DATE'] || '—'}`,
+                        `**GP:** ${fieldValue(member['GP'])}\n` +
+                        `**Start:** ${fieldValue(member['GP START DATE'])}\n` +
+                        `**End:** ${fieldValue(member['GP END DATE'])}`,
                     inline: false
                 });
             }
@@ -1328,11 +1334,11 @@ if (subcommand === 'set' || subcommand === 'proset') {
                     .setTitle('🟡 Gold Pass Information')
                     .setDescription(`Gold Pass information for **${member['IGN']}**`)
                     .addFields(
-                        { name: 'IGN', value: member['IGN'] || '—', inline: true },
-                        { name: 'Gold Pass', value: member['GP'] || '—', inline: true },
+                        { name: 'IGN', value: fieldValue(member['IGN']), inline: true },
+                        { name: 'Gold Pass', value: fieldValue(member['GP']), inline: true },
                         { name: 'Status', value: status, inline: true },
-                        { name: 'Start Date', value: startDate || '—', inline: true },
-                        { name: 'End Date', value: endDate || '—', inline: true },
+                        { name: 'Start Date', value: fieldValue(startDate), inline: true },
+                        { name: 'End Date', value: fieldValue(endDate), inline: true },
                         { name: 'Remaining', value: remainingText, inline: true }
                     );
 
