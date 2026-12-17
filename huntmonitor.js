@@ -37,6 +37,15 @@ function loadState() {
     try {
         if (!fs.existsSync(STATE_FILE)) return defaultState();
         const parsed = JSON.parse(fs.readFileSync(STATE_FILE, 'utf8'));
+        // Clean-up: earlier versions could activate non-hunt posts (battle passes, sales).
+        // Forum-detected hunts without the proDrop mark are discarded and re-detected properly.
+        const unverified = (h) => h && h.source === 'forum' && h.proDrop !== true;
+        if (unverified(parsed.activeHunt)) {
+            console.warn(`Hunt tracker: discarding unverified active hunt "${parsed.activeHunt.name}".`);
+            parsed.activeHunt = null;
+            parsed.lastReminderKey = null;
+        }
+        if (Array.isArray(parsed.upcomingHunts)) parsed.upcomingHunts = parsed.upcomingHunts.filter(h => !unverified(h));
         return {
             ...defaultState(),
             ...parsed,
@@ -370,13 +379,14 @@ function checkHuntPost(thread, text) {
     const normalized = String(text || '').replace(/\s+/g, ' ').trim();
     const hasEventAvailability = /\bEVENT\s+AVAILABILITY\b/i.test(normalized);
     const hasProDrop = PRO_DROP_RE.test(normalized);
-    const mentionsHuntOrBox = /\bhunt\b|\bbox\b/i.test(normalized);
     const availability = parseAvailability(normalized);
 
     const reasons = [];
     if (!availability) reasons.push('no readable date range (e.g. "December 18, 2026 - January 1, 2027")');
-    if (!hasProDrop && !(hasEventAvailability && mentionsHuntOrBox)) {
-        reasons.push('no Pro Party of the Day / PPOTD section and no EVENT AVAILABILITY + hunt/box wording');
+    // Hunts always have a "Pro Party of the Day Drop" section. Battle passes, sales and
+    // other LIMITED-TIME CONTENT posts also have EVENT AVAILABILITY dates but no PPOTD drop.
+    if (!hasProDrop) {
+        reasons.push('no Pro Party of the Day Drop section (not a hunt: e.g. battle pass, sale or other limited-time content)');
     }
     return { normalized, hasEventAvailability, hasProDrop, availability, reasons, isHunt: reasons.length === 0 };
 }
@@ -424,6 +434,7 @@ function extractHuntDetails(thread, text) {
         reward,
         proDropLimit: PRO_DROP_LIMIT,
         source: 'forum',
+        proDrop: true,
         manualOverride: false,
         detectedAt: new Date().toISOString(),
         completeness: { name: Boolean(name), dates: true, box: Boolean(box), reward: Boolean(reward) },
