@@ -27,6 +27,7 @@ function defaultState() {
         upcomingHunts: [],
         seenHuntIds: [],
         incompleteNotifiedIds: [],
+        unrecognisedNotifiedIds: [],
         lastReminderKey: null,
         lastEndAnnouncementKey: null,
     };
@@ -41,6 +42,7 @@ function loadState() {
             ...parsed,
             seenHuntIds: Array.isArray(parsed.seenHuntIds) ? parsed.seenHuntIds.map(String) : [],
             incompleteNotifiedIds: Array.isArray(parsed.incompleteNotifiedIds) ? parsed.incompleteNotifiedIds.map(String) : [],
+            unrecognisedNotifiedIds: Array.isArray(parsed.unrecognisedNotifiedIds) ? parsed.unrecognisedNotifiedIds.map(String) : [],
         };
     } catch (error) {
         console.error('Hunt tracker state load failed:', error);
@@ -84,17 +86,27 @@ function htmlToText(html) {
 }
 
 async function fetchHtml(url) {
-    const response = await fetch(url, {
-        headers: {
-            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/151.0.0.0 Safari/537.36',
-            'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-            'Accept-Language': 'en-US,en;q=0.9',
-            'Cache-Control': 'no-cache',
-        },
-        redirect: 'follow',
-    });
-    if (!response.ok) throw new Error(`PIMD forum returned HTTP ${response.status}`);
-    return response.text();
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 20000);
+    try {
+        const response = await fetch(url, {
+            headers: {
+                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/151.0.0.0 Safari/537.36',
+                'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+                'Accept-Language': 'en-US,en;q=0.9',
+                'Cache-Control': 'no-cache',
+            },
+            redirect: 'follow',
+            signal: controller.signal,
+        });
+        if (!response.ok) throw new Error(`PIMD forum returned HTTP ${response.status}`);
+        return await response.text();
+    } catch (error) {
+        if (error.name === 'AbortError') throw new Error('PIMD forum request timed out after 20s');
+        throw error;
+    } finally {
+        clearTimeout(timer);
+    }
 }
 
 function parseThreads(html) {
@@ -145,6 +157,60 @@ function extractFirstPost(html) {
     return htmlToText(source).slice(0, 16000);
 }
 
+// The forum puts the start of the first post in its og:description meta tag
+// ("EVENT AVAILABILITY December 17th, 2026 - ... 12 PM Pacific Time ..."). If the
+// post body cannot be extracted (markup change), that meta text is a safe fallback.
+function extractMetaDescription(html) {
+    const source = String(html || '');
+    const a = source.match(/<meta\b[^>]*?(?:property|name)=["'](?:og:)?description["'][^>]*?content=(?:"([^"]*)"|'([^']*)')/i);
+    const b = source.match(/<meta\b[^>]*?content=(?:"([^"]*)"|'([^']*)')[^>]*?(?:property|name)=["'](?:og:)?description["']/i);
+    const m = a || b;
+    return m ? htmlToText(m[1] ?? m[2] ?? '') : '';
+}
+
+function extractPostText(html) {
+    const post = extractFirstPost(html);
+    if (/EVENT\s+AVAILABILITY/i.test(post)) return post;
+    const meta = extractMetaDescription(html);
+    if (/EVENT\s+AVAILABILITY/i.test(meta)) return meta;
+    return post;
+}
+
+function parseRssThreads(xml) {
+    const results = [];
+    const seen = new Set();
+    const clean = (v) => decodeHtml(String(v || '').replace(/<!\[CDATA\[|\]\]>/g, '')).trim();
+    for (const item of String(xml || '').match(/<item\b[\s\S]*?<\/item>/gi) || []) {
+        const title = clean((item.match(/<title>([\s\S]*?)<\/title>/i) || [])[1]);
+        const link = clean((item.match(/<link>([\s\S]*?)<\/link>/i) || [])[1]);
+        const idMatch = link.match(/\.([0-9]+)\/?(?:[?#].*)?$/);
+        if (!title || !idMatch || !link.includes('/threads/') || seen.has(idMatch[1])) continue;
+        seen.add(idMatch[1]);
+        results.push({ id: idMatch[1], title, url: link });
+    }
+    return results;
+}
+
+// Reads the events list from the normal page; if that fails or yields nothing,
+// falls back to the forum's RSS feed so one broken source does not blind the bot.
+async function fetchThreadList() {
+    let htmlError;
+    try {
+        const threads = parseThreads(await fetchHtml(EVENTS_URL));
+        if (threads.length) return { threads, source: 'html' };
+        htmlError = 'events page returned no parseable thread links';
+    } catch (error) {
+        htmlError = error.message;
+    }
+    try {
+        const threads = parseRssThreads(await fetchHtml(`${EVENTS_URL}index.rss`));
+        if (threads.length) return { threads, source: 'rss', htmlError };
+        return { threads: [], source: 'none', error: `${htmlError}; RSS feed returned no items` };
+    } catch (error) {
+        return { threads: [], source: 'none', error: `${htmlError}; RSS: ${error.message}` };
+    }
+}
+
 function parseDateParts(text) {
     const months = {
         january: 0, jan: 0, february: 1, feb: 1, march: 2, mar: 2,
@@ -187,68 +253,156 @@ function zonedDateTimeToUtc(parts, timeZone) {
     return new Date(guess);
 }
 
+const MONTH_PATTERN = 'January|February|March|April|May|June|July|August|September|October|November|December|Jan|Feb|Mar|Apr|Jun|Jul|Aug|Sept|Sep|Oct|Nov|Dec';
+const MONTH_INDEX = {
+    january: 0, jan: 0, february: 1, feb: 1, march: 2, mar: 2,
+    april: 3, apr: 3, may: 4, june: 5, jun: 5, july: 6, jul: 6,
+    august: 7, aug: 7, september: 8, sep: 8, sept: 8, october: 9, oct: 9,
+    november: 10, nov: 10, december: 11, dec: 11,
+};
+const ZONE_PATTERN = 'Pacific(?:\\s+(?:Standard|Daylight))?(?:\\s+Time)?|PST|PDT|PT|Eastern(?:\\s+(?:Standard|Daylight))?(?:\\s+Time)?|EST|EDT|ET|UTC|GMT';
+// PIMD announces hunts in Pacific time. Used when the post gives no time/zone.
+const DEFAULT_HUNT_HOUR = 12;
+const PRO_DROP_RE = /\bPro(?:fessional)?\s+Part(?:y|ies)\s+of\s+the\s+Day(?:\s+Drops?)?\b|\bPPOTD\b/i;
+
+function zoneToIana(label) {
+    const z = String(label || '').toLowerCase();
+    if (!z) return PACIFIC_TZ;
+    if (z.startsWith('pacific') || z === 'pt' || z === 'pst' || z === 'pdt') return PACIFIC_TZ;
+    if (z.startsWith('eastern') || z === 'et' || z === 'est' || z === 'edt') return EASTERN_TZ;
+    if (z === 'utc' || z === 'gmt') return 'UTC';
+    return PACIFIC_TZ;
+}
+
+// Finds every "Month D, YYYY" or "D Month YYYY" date in the text, in order.
+function findDates(text) {
+    const re = new RegExp(
+        `\\b(?:(${MONTH_PATTERN})\\.?\\s+(\\d{1,2})(?:st|nd|rd|th)?,?\\s+(\\d{4})|(\\d{1,2})(?:st|nd|rd|th)?\\s+(?:of\\s+)?(${MONTH_PATTERN})\\.?,?\\s+(\\d{4}))\\b`,
+        'gi'
+    );
+    const found = [];
+    let m;
+    while ((m = re.exec(text))) {
+        const monthName = (m[1] || m[5]).toLowerCase();
+        const day = Number(m[2] || m[4]);
+        const year = Number(m[3] || m[6]);
+        const month = MONTH_INDEX[monthName];
+        const check = new Date(Date.UTC(year, month, day));
+        if (check.getUTCFullYear() !== year || check.getUTCMonth() !== month || check.getUTCDate() !== day) continue;
+        found.push({ index: m.index, end: m.index + m[0].length, year, month, day });
+    }
+    return found;
+}
+
+// Finds a clock time such as "12 PM PST", "12:00 p.m. (Pacific Time)", "noon".
+function findTime(text) {
+    const re = new RegExp(
+        `\\b(\\d{1,2})(?::(\\d{2}))?\\s*([ap])\\.?m\\.?(?![a-z])(?:\\s*[(\\[]?\\s*(${ZONE_PATTERN})\\b[)\\]]?)?` +
+        `|\\b(noon|midnight)\\b(?:\\s*[(\\[]?\\s*(${ZONE_PATTERN})\\b[)\\]]?)?`,
+        'i'
+    );
+    const m = re.exec(text);
+    if (!m) return null;
+    if (m[5]) {
+        return { hour: m[5].toLowerCase() === 'noon' ? 12 : 0, minute: 0, zoneLabel: m[6] || '', label: m[0].trim() };
+    }
+    let hour = Number(m[1]);
+    const minute = Number(m[2] || 0);
+    if (hour < 1 || hour > 12 || minute > 59) return null;
+    hour = hour % 12;
+    if (m[3].toLowerCase() === 'p') hour += 12;
+    return { hour, minute, zoneLabel: m[4] || '', label: m[0].trim() };
+}
+
 function parseAvailability(text) {
     const source = String(text || '');
-    const availabilityMatch = source.match(/EVENT\s+AVAILABILITY([\s\S]{0,900}?)(?=\b(?:INVITE PARTY AVAILABILITY|PARTY AVAILABILITY)\b|$)/i);
-    if (!availabilityMatch) return null;
-    const block = availabilityMatch[1];
 
-    const datePattern = /\b(January|February|March|April|May|June|July|August|September|October|November|December|Jan|Feb|Mar|Apr|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)\s+\d{1,2}(?:st|nd|rd|th)?[,]?\s+\d{4}\s*[-–—]\s*(January|February|March|April|May|June|July|August|September|October|November|December|Jan|Feb|Mar|Apr|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)\s+\d{1,2}(?:st|nd|rd|th)?[,]?\s+\d{4}/i;
-    const dates = block.match(datePattern);
-    if (!dates) return null;
-    const pieces = dates[0].split(/\s*[-–—]\s*/);
-    const startParts = parseDateParts(pieces[0]);
-    const endParts = parseDateParts(pieces[1]);
-    if (!startParts || !endParts) return null;
+    // Prefer the "EVENT AVAILABILITY" section. If the post uses different
+    // wording, fall back to scanning the whole post for a date range.
+    let block = source;
+    const heading = /EVENT\s+AVAILABILITY\s*:?/i.exec(source);
+    if (heading) {
+        const after = source.slice(heading.index + heading[0].length);
+        const stop = /\b(?:INVITE\s+)?PARTY\s+AVAILABILITY\b/i.exec(after);
+        block = after.slice(0, stop ? Math.min(stop.index, 1200) : 1200);
+    }
 
-    // Read the published clock time and timezone from the announcement.
-    // Never assume a Singapore wall-clock time: Pacific's IANA timezone
-    // automatically applies PST or PDT for the date being converted.
-    const timeMatch = block.match(/\b(\d{1,2})(?::(\d{2}))?\s*(AM|PM)\s*(Pacific(?:\s+Time)?|PT|Eastern(?:\s+Time)?|ET|UTC|GMT)\b/i);
-    if (!timeMatch) return null;
-    let hour = Number(timeMatch[1]) % 12;
-    const minute = Number(timeMatch[2] || 0);
-    if (minute > 59) return null;
-    if (timeMatch[3].toUpperCase() === 'PM') hour += 12;
+    const dates = findDates(block);
+    if (dates.length < 2) return null;
 
-    const zoneLabel = timeMatch[4].toLowerCase();
-    let timeZone;
-    if (zoneLabel.startsWith('pacific') || zoneLabel === 'pt') timeZone = PACIFIC_TZ;
-    else if (zoneLabel.startsWith('eastern') || zoneLabel === 'et') timeZone = EASTERN_TZ;
-    else if (zoneLabel === 'utc' || zoneLabel === 'gmt') timeZone = 'UTC';
-    else return null;
+    // Use the first pair of dates joined by a range word ("-", "to", "until"...).
+    let pair = null;
+    for (let i = 0; i < dates.length - 1; i++) {
+        const between = block.slice(dates[i].end, dates[i + 1].index);
+        if (between.length <= 80 && /[-–—]|\bto\b|\bthrough\b|\buntil\b|\btill\b/i.test(between)) {
+            pair = [dates[i], dates[i + 1]];
+            break;
+        }
+    }
+    if (!pair) return null;
+    const [startDate, endDate] = pair;
 
-    const startAt = zonedDateTimeToUtc({ ...startParts, hour, minute, second: 0 }, timeZone);
-    const endAt = zonedDateTimeToUtc({ ...endParts, hour, minute, second: 0 }, timeZone);
+    // Look for a time right after each date; otherwise use the first time in
+    // the block; otherwise default to 12:00 PM Pacific.
+    const nearStart = findTime(block.slice(startDate.end, startDate.end + 45));
+    const nearEnd = findTime(block.slice(endDate.end, endDate.end + 45));
+    const anyTime = findTime(block);
+    const startTime = nearStart || anyTime || { hour: DEFAULT_HUNT_HOUR, minute: 0, zoneLabel: '', label: 'default 12:00 PM Pacific' };
+    const endTime = nearEnd || (nearStart ? nearStart : anyTime) || startTime;
+
+    const startZone = zoneToIana(startTime.zoneLabel || endTime.zoneLabel);
+    const endZone = zoneToIana(endTime.zoneLabel || startTime.zoneLabel);
+
+    const startAt = zonedDateTimeToUtc({ year: startDate.year, month: startDate.month, day: startDate.day, hour: startTime.hour, minute: startTime.minute, second: 0 }, startZone);
+    const endAt = zonedDateTimeToUtc({ year: endDate.year, month: endDate.month, day: endDate.day, hour: endTime.hour, minute: endTime.minute, second: 0 }, endZone);
     if (endAt <= startAt) return null;
     return {
         startAt: startAt.toISOString(),
         endAt: endAt.toISOString(),
-        sourceTimeZone: timeZone,
-        sourceTimeLabel: timeMatch[0].trim(),
+        sourceTimeZone: endZone,
+        sourceTimeLabel: endTime.label,
     };
 }
 
-function extractHuntDetails(thread, text) {
+// Explains why a forum post is (not) treated as a hunt. Used by extractHuntDetails
+// and by the diagnose tools so a rejection is never a mystery.
+function checkHuntPost(thread, text) {
     const normalized = String(text || '').replace(/\s+/g, ' ').trim();
     const hasEventAvailability = /\bEVENT\s+AVAILABILITY\b/i.test(normalized);
-    const hasProDrop = /\bPro Party of the Day Drop\b/i.test(normalized);
+    const hasProDrop = PRO_DROP_RE.test(normalized);
+    const mentionsHuntOrBox = /\bhunt\b|\bbox\b/i.test(normalized);
     const availability = parseAvailability(normalized);
-    if (!hasEventAvailability || !hasProDrop || !availability) return null;
+
+    const reasons = [];
+    if (!availability) reasons.push('no readable date range (e.g. "December 18, 2026 - January 1, 2027")');
+    if (!hasProDrop && !(hasEventAvailability && mentionsHuntOrBox)) {
+        reasons.push('no Pro Party of the Day / PPOTD section and no EVENT AVAILABILITY + hunt/box wording');
+    }
+    return { normalized, hasEventAvailability, hasProDrop, availability, reasons, isHunt: reasons.length === 0 };
+}
+
+function extractHuntDetails(thread, text) {
+    const check = checkHuntPost(thread, text);
+    if (!check.isHunt) return null;
+    const { normalized, availability } = check;
 
     // Hunt names are usually included in the thread title. Remove XenForo's
-    // CURRENT EVENT prefix without hardcoding any particular hunt name.
-    let name = String(thread.title || '').replace(/^\s*CURRENT\s+EVENT\s*[-:|]?\s*/i, '').trim();
-    if (!name || /^current event$/i.test(name)) {
+    // CURRENT/NEW/UPCOMING EVENT prefix without hardcoding any hunt name.
+    let name = String(thread.title || '')
+        .replace(/^\s*(?:CURRENT|NEW|UPCOMING|NEXT)?\s*EVENT\s*[-:|–—]?\s*/i, '')
+        .trim();
+    if (!name || /^(?:current\s+)?event$/i.test(name)) {
         const beforeAvailability = normalized.split(/EVENT\s+AVAILABILITY/i)[0].trim();
         name = beforeAvailability.split(/\s+/).slice(-8).join(' ').trim();
     }
 
     // The actual hunt box is commonly the standalone box name nearest the
     // PPOTD section. This handles new box names without maintaining a list.
-    const beforeProDrop = normalized.split(/Pro Party of the Day Drop/i)[0];
+    const beforeProDrop = normalized.split(PRO_DROP_RE)[0];
     const boxMatches = [...beforeProDrop.matchAll(/\b([A-Z][A-Za-z0-9'’& -]{1,55}\bBox)\b/g)];
     let box = boxMatches.length ? boxMatches[boxMatches.length - 1][1].trim() : null;
+    // Drop leading words that belong to the neighbouring sentence, e.g. "PM Pacific Time".
+    if (box) box = box.replace(/^(?:(?:AM|PM|Pacific|Eastern|Time|PST|PDT|PT|ET|UTC|Avatars|Furniture|Available|Offers)\s+)+/, '').trim() || null;
     if (box && /Furniture Box$/i.test(box)) {
         const standalone = [...beforeProDrop.matchAll(/(?:^|\s)([A-Z][A-Za-z0-9'’& -]{1,45}\bBox)\s*(?=$|[.!])/g)];
         if (standalone.length) box = standalone[standalone.length - 1][1].trim();
@@ -379,6 +533,80 @@ async function sendToBothChannels(payload) {
     }
 }
 
+const monitorStatus = {
+    lastScanAt: null,
+    lastOk: null,
+    lastError: null,
+    source: null,
+    threadsFound: 0,
+    inspected: 0,
+    candidates: 0,
+    consecutiveFailures: 0,
+    rejected: [],
+};
+let failureAlerted = false;
+
+function getMonitorStatus() {
+    return JSON.parse(JSON.stringify(monitorStatus));
+}
+
+async function sendAdminAlert(content) {
+    if (!clientRef) return false;
+    try {
+        const channel = await clientRef.channels.fetch(REMINDER_CHANNEL_IDS[0]);
+        if (!channel?.isTextBased?.() || typeof channel.send !== 'function') return false;
+        await channel.send({ content, allowedMentions: { parse: [] } });
+        return true;
+    } catch (error) {
+        console.warn(`Hunt tracker admin alert failed: ${error.message}`);
+        return false;
+    }
+}
+
+// Called on every failed scan. Three failures in a row (about 15 minutes) means
+// the bot is blind, so tell the admins once instead of failing silently in logs.
+async function recordScanFailure(message) {
+    monitorStatus.lastOk = false;
+    monitorStatus.lastError = message;
+    monitorStatus.consecutiveFailures += 1;
+    if (monitorStatus.consecutiveFailures >= 3 && !failureAlerted) {
+        const sent = await sendAdminAlert(
+            `⚠️ **Hunt monitor cannot read the PIMD forum** (${monitorStatus.consecutiveFailures} scans in a row failed).\n` +
+            `Last error: ${message}\n` +
+            `New hunts will not be detected until this is fixed. You can still use the manual hunt command.`
+        );
+        if (sent) failureAlerted = true;
+    }
+}
+
+function recordScanSuccess() {
+    monitorStatus.lastOk = true;
+    monitorStatus.lastError = null;
+    monitorStatus.consecutiveFailures = 0;
+    failureAlerted = false;
+}
+
+// If nothing is being tracked and the forum has an event-looking thread the
+// parser rejected, tell the admins why (once per thread) instead of staying silent.
+async function alertUnrecognisedThreads(rejected, state) {
+    const notified = Array.isArray(state.unrecognisedNotifiedIds) ? state.unrecognisedNotifiedIds : [];
+    const fresh = rejected.filter(item => !notified.includes(item.id));
+    if (!fresh.length) return;
+
+    // The events forum only holds event posts, so alert on the newest few unrecognised
+    // threads (event-looking ones first), once each, rather than staying silent.
+    const alertable = [...fresh].sort((a, b) => Number(b.looksLikeEvent) - Number(a.looksLikeEvent)).slice(0, 3);
+    for (const item of alertable) {
+        await sendAdminAlert(
+            `⚠️ **Event post not recognised as a hunt:** ${item.title}\n` +
+            `Reason: ${item.reasons.join('; ')}\n` +
+            `🔗 ${item.url}\n` +
+            `If this is the new hunt, set it manually and send the post text to the developer so the parser can be updated.`
+        );
+    }
+    state.unrecognisedNotifiedIds = [...notified, ...fresh.map(item => item.id)].slice(-200);
+}
+
 async function notifyAdminIncompleteHunt(hunt) {
     const missing = [];
     if (!hunt.box) missing.push('Hunt box');
@@ -415,18 +643,23 @@ async function announceHuntStart(hunt) {
     await sendToBothChannels(buildReminder(hunt, day, now));
 }
 
-async function scanForum() {
+async function scanForum({ force = false } = {}) {
     if (checkInProgress) return { ok: false, busy: true, message: 'A hunt scan is already running.' };
     checkInProgress = true;
 
     try {
-        const listHtml = await fetchHtml(EVENTS_URL);
-        const threads = parseThreads(listHtml);
+        monitorStatus.lastScanAt = new Date().toISOString();
+        const listing = await fetchThreadList();
+        const threads = listing.threads;
+        monitorStatus.source = listing.source;
+        monitorStatus.threadsFound = threads.length;
 
         if (!threads.length) {
-            console.warn('Hunt tracker: forum returned no parseable event threads.');
-            return { ok: false, found: 0, message: 'No parseable event threads were returned.' };
+            console.warn(`Hunt tracker: could not read event threads (${listing.error}).`);
+            await recordScanFailure(listing.error || 'No parseable event threads were returned.');
+            return { ok: false, found: 0, message: listing.error || 'No parseable event threads were returned.' };
         }
+        if (listing.source === 'rss') console.warn(`Hunt tracker: events page failed (${listing.htmlError}); using RSS fallback.`);
 
         const state = loadState();
         state.seenHuntIds = Array.isArray(state.seenHuntIds)
@@ -437,24 +670,45 @@ async function scanForum() {
             : [];
 
         const candidates = [];
+        const rejected = [];
+        let inspected = 0;
         const now = new Date();
 
         for (const thread of threads.slice(0, 30)) {
-            if (state.seenHuntIds.includes(thread.id)) continue;
+            if (!force && state.seenHuntIds.includes(thread.id)) continue;
             if (state.upcomingHunts.some(item => item.id === thread.id)) continue;
+            if (force && state.activeHunt?.id === thread.id) continue;
 
             try {
                 const threadHtml = await fetchHtml(thread.url);
-                const text = extractFirstPost(threadHtml);
-                const hunt = extractHuntDetails(thread, text);
+                const text = extractPostText(threadHtml);
+                const check = checkHuntPost(thread, text);
+                const hunt = check.isHunt ? extractHuntDetails(thread, text) : null;
+                inspected++;
 
-                if (hunt) candidates.push(hunt);
+                if (hunt) {
+                    candidates.push(hunt);
+                } else {
+                    rejected.push({
+                        id: thread.id,
+                        title: thread.title,
+                        url: thread.url,
+                        reasons: check.reasons,
+                        looksLikeEvent: /\bevent\b|\bhunt\b/i.test(thread.title) || check.hasEventAvailability,
+                    });
+                }
             } catch (error) {
                 console.warn(
                     `Hunt tracker could not inspect thread ${thread.id}: ${error.message}`
                 );
             }
         }
+
+        monitorStatus.inspected = inspected;
+        monitorStatus.candidates = candidates.length;
+        monitorStatus.rejected = rejected.slice(0, 10).map(({ id, title, reasons }) => ({ id, title, reasons }));
+        recordScanSuccess();
+        console.log(`Hunt scan: ${threads.length} threads via ${listing.source}, ${inspected} inspected, ${candidates.length} hunts found, ${rejected.length} not hunts.`);
 
         candidates.sort((a, b) => new Date(a.startAt) - new Date(b.startAt));
         for (const hunt of candidates) await notifyAdminIncompleteHunt(hunt);
@@ -521,19 +775,55 @@ async function scanForum() {
             break;
         }
 
+        const trackingSomething =
+            (state.activeHunt && new Date(state.activeHunt.endAt) >= now) || state.upcomingHunts.length > 0;
+        if (!trackingSomething && !candidates.length && rejected.length) {
+            await alertUnrecognisedThreads(rejected, state);
+        }
+
         saveState(state);
-        return { ok: true, threads: threads.length, detected: candidates.length, queued, activated, candidates };
+        return { ok: true, source: listing.source, threads: threads.length, inspected, detected: candidates.length, rejected: rejected.length, queued, activated, candidates };
     } catch (error) {
         console.error('Hunt forum scan failed (will retry):', error.message);
+        await recordScanFailure(error.message);
         return { ok: false, error: error.message };
     } finally {
         checkInProgress = false;
     }
 }
 
-async function refreshHuntMonitor() {
+async function refreshHuntMonitor(options = {}) {
     lastForumScanAt = Date.now();
-    return scanForum();
+    return scanForum(options);
+}
+
+// Admin debugging: shows what the bot sees on the events page and why each
+// thread is or is not treated as a hunt. Does not change any state.
+async function diagnoseForum(limit = 8) {
+    const listing = await fetchThreadList();
+    const threads = listing.threads;
+    const state = loadState();
+    const report = [];
+    for (const thread of threads.slice(0, limit)) {
+        const entry = { id: thread.id, title: thread.title, url: thread.url, seen: state.seenHuntIds.includes(thread.id) };
+        try {
+            const text = extractPostText(await fetchHtml(thread.url));
+            const check = checkHuntPost(thread, text);
+            entry.isHunt = check.isHunt;
+            entry.reasons = check.reasons;
+            entry.postLength = text.length;
+            entry.hasEventAvailability = check.hasEventAvailability;
+            entry.hasProDrop = check.hasProDrop;
+            entry.startAt = check.availability?.startAt || null;
+            entry.endAt = check.availability?.endAt || null;
+            const idx = text.search(/AVAILABILITY/i);
+            entry.availabilitySnippet = idx >= 0 ? text.slice(idx, idx + 300) : text.slice(0, 300);
+        } catch (error) {
+            entry.error = error.message;
+        }
+        report.push(entry);
+    }
+    return { source: listing.source, listError: listing.error || null, threadsFound: threads.length, activeHunt: state.activeHunt?.name || null, upcoming: state.upcomingHunts.map(h => h.name), monitor: getMonitorStatus(), report };
 }
 
 async function processSchedule() {
@@ -815,6 +1105,9 @@ module.exports = {
     getHuntProgress,
     scanForum,
     refreshHuntMonitor,
+    diagnoseForum,
+    getMonitorStatus,
+    checkHuntPost,
     parseAvailability,
     extractHuntDetails,
     extractFirstPost,
